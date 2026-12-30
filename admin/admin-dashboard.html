@@ -1,0 +1,1621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Admin Dashboard</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon.png">
+  <link rel="apple-touch-icon" href="../favicon.png">
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+  <!-- Firebase (same config file you already use) -->
+  <script type="module">
+    import { db } from "../firebase/firebase-config.js";
+    import {
+      ref,
+      onValue,
+      get,
+      set,
+      runTransaction
+    } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+    const container = document.getElementById("adminOrders");
+    const pendingOnly = document.getElementById("pendingOnly");
+    const pendingCount = document.getElementById("pendingCount");
+    const savingOrders = new Set();
+
+    /* =========================
+       STATUS COLOR HELPERS
+    ========================= */
+
+    let allOrdersCache = [];
+    let searchQuery = "";
+    let awbQuery = "";
+    let selectedDateRange = "ALL";
+    let customFromDate = null;
+    let customToDate = null;
+
+
+    function getStatusBorder(status) {
+      if (!status) return "border-gray-500";
+
+      status = status.toUpperCase();
+
+      if (status.includes("DELIVERED")) return "border-green-500";
+      if (status.includes("CANCEL") || status.includes("RTO")) return "border-red-500";
+      if (status.includes("OUT")) return "border-orange-400";
+      if (status.includes("PENDING")) return "border-yellow-400";
+      if (status.includes("TRANSIT")) return "border-blue-400";
+
+      return "border-gray-500";
+    }
+
+    function getStatusText(status) {
+      if (!status) return "text-gray-300";
+      status = status.toUpperCase();
+
+      if (status.includes("DELIVERED")) return "text-green-400";
+      if (status.includes("CANCEL") || status.includes("RTO")) return "text-red-400";
+      if (status.includes("OUT")) return "text-orange-300";
+      if (status.includes("PENDING")) return "text-yellow-300";
+      if (status.includes("TRANSIT")) return "text-blue-300";
+
+      return "text-gray-300";
+    }
+
+    /* =========================
+       ADMIN REALTIME RENDER
+    ========================= */
+
+    // Event listeners for filters and search
+    pendingOnly.addEventListener("change", renderUI);
+
+    searchInput.addEventListener("input", e => {
+  searchQuery = e.target.value.toLowerCase();
+  renderUI();
+});
+
+dateFilter.addEventListener("change", e => {
+  selectedDateRange = e.target.value;
+
+  const show = selectedDateRange === "CUSTOM";
+  fromDate.classList.toggle("hidden", !show);
+  toDate.classList.toggle("hidden", !show);
+
+  renderUI();
+});
+
+fromDate.addEventListener("change", e => {
+  customFromDate = new Date(e.target.value).getTime();
+  renderUI();
+});
+
+toDate.addEventListener("change", e => {
+  customToDate = new Date(e.target.value).getTime() + 86400000;
+  renderUI();
+});
+
+document.getElementById("telecallerFilter")
+.addEventListener("change", (e) => {
+  selectedTelecaller = e.target.value;
+  renderUI();
+});
+
+async function openTrackingByAWB(awb) {
+
+  if (!awb) return alert("Enter AWB");
+
+  try {
+
+    const res = await fetch(
+      `https://proxy-new.ssrijan-007-sys.deno.net/track?waybills=${awb}`
+    );
+
+    const data = await res.json();
+
+    const shipment = data?.ShipmentData?.[0]?.Shipment;
+
+    if (!shipment) {
+      alert("No tracking found");
+      return;
+    }
+
+    const scans = shipment.Scans || [];
+
+    if (!scans.length) {
+      trackingTimeline.innerHTML = "<p>No scans available</p>";
+    } else {
+
+      trackingTimeline.innerHTML = scans
+        .slice()
+        .reverse()
+        .map(scan => {
+
+          const detail = scan.ScanDetail || {};
+
+          return `
+            <div class="border-b pb-2">
+
+              <div class="font-semibold text-blue-700">
+                ${detail.Scan || "Status Update"}
+              </div>
+
+              <div class="text-sm text-gray-600">
+                ${new Date(detail.ScanDateTime).toLocaleString()}
+              </div>
+
+              ${
+                detail.Instructions
+                  ? `<div class="text-sm text-gray-800">
+                       ${detail.Instructions}
+                     </div>`
+                  : ""
+              }
+
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    document.getElementById("trackingModal").classList.remove("hidden");
+
+  } catch (err) {
+    console.error(err);
+    alert("Tracking failed");
+  }
+}
+
+function closeTracking() {
+  document.getElementById("trackingModal").classList.add("hidden");
+}
+window.closeTracking = closeTracking;
+window.openTrackingByAWB = openTrackingByAWB;
+
+/* ================= PENDING ORDER ACTIONS ================= */
+
+function isPending(order) {
+  return String(order?.status || "").trim().toUpperCase() === "PENDING";
+}
+
+// Keep the actual Firebase keys separate from the fields displayed on the card.
+function orderCard(order, telecallerKey, phoneKey, orderKey) {
+  return {
+    ...order,
+    phone: order.phone || phoneKey,
+    orderId: order.orderId || orderKey,
+    telecaller: telecallerKey.split("_")[0].toUpperCase(),
+    telecallerKey,
+    actionKey: [telecallerKey, phoneKey, orderKey].map(encodeURIComponent).join("/")
+  };
+}
+
+function pendingActions(order) {
+  if (!isPending(order)) return "";
+  const busy = savingOrders.has(order.actionKey);
+  return `
+    <div data-order-key="${order.actionKey}"
+         class="flex flex-wrap items-center gap-2 mt-3 border-t border-white/10 pt-3">
+      <button type="button" data-mark="DELIVERED" ${busy ? "disabled" : ""}
+        class="rounded bg-green-700 hover:bg-green-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50">
+        Mark Delivered
+      </button>
+      <button type="button" data-mark="RTO" ${busy ? "disabled" : ""}
+        class="rounded bg-red-700 hover:bg-red-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50">
+        Mark RTO
+      </button>
+      ${busy ? '<span class="text-sm text-gray-300" role="status">Saving…</span>' : ""}
+    </div>`;
+}
+
+// The two branches share a telecaller. Commit the status and delivery copy
+// together, and recheck PENDING on each retry if another admin edits the order.
+function finishPendingOrder(tc, phone, orderId, status, now) {
+  const order = tc?.Orders?.[phone]?.[orderId];
+  if (!isPending(order) || tc.Delivered?.[phone]?.[orderId] != null) return;
+  if (status !== "DELIVERED" && status !== "RTO") return;
+
+  const updated = { ...order, status, trackable: false, lastTrackedAt: now };
+  tc.Orders[phone][orderId] = updated;
+
+  if (status === "DELIVERED") {
+    tc.Delivered ??= {};
+    tc.Delivered[phone] ??= {};
+    tc.Delivered[phone][orderId] = { ...updated, deliveredAt: now };
+  }
+  return tc;
+}
+
+container.addEventListener("click", async event => {
+  const button = event.target.closest("button[data-mark]");
+  if (!button || button.disabled) return;
+  const key = button.closest("[data-order-key]")?.dataset.orderKey;
+  const status = button.dataset.mark;
+  if (!key || savingOrders.has(key) || !["DELIVERED", "RTO"].includes(status)) return;
+
+  const [tcKey, phone, orderId] = key.split("/").map(decodeURIComponent);
+  const order = window.telecallersData?.[tcKey]?.Orders?.[phone]?.[orderId];
+  if (!isPending(order)) {
+    alert("This order is no longer pending. No changes were made.");
+    return;
+  }
+
+  const label = status === "DELIVERED" ? "Delivered" : "RTO";
+  const details = `${order.name || "Customer"} (${order.phone || phone}) · ₹${order.amount || 0}`;
+  if (!confirm(`Mark order ${order.orderId || orderId} as ${label}?\n${details}`)) return;
+
+  savingOrders.add(key);
+  renderUI();
+  try {
+    const now = Date.now();
+    const result = await runTransaction(
+      ref(db, `Telecallers/${tcKey}`),
+      tc => finishPendingOrder(tc, phone, orderId, status, now),
+      { applyLocally: false }
+    );
+    if (!result.committed) {
+      alert("This order is no longer pending or already has a delivery record. No changes were made.");
+      return;
+    }
+    showOrderNotice(`Order ${order.orderId || orderId} marked as ${label}.`);
+  } catch (err) {
+    console.error("Could not update pending order", err);
+    alert("Could not save the order status. Check your connection and Firebase permissions, then try again.");
+  } finally {
+    savingOrders.delete(key);
+    renderUI();
+  }
+});
+
+let noticeTimeout;
+function showOrderNotice(message) {
+  const notice = document.getElementById("orderNotice");
+  clearTimeout(noticeTimeout);
+  notice.textContent = message;
+  notice.classList.remove("hidden");
+  noticeTimeout = setTimeout(() => notice.classList.add("hidden"), 3500);
+}
+
+
+    async function searchByAWB(awb) {
+
+  if (!awb) {
+    renderUI();
+    return;
+  }
+
+  try {
+
+    const res = await fetch(
+      `https://proxy-new.ssrijan-007-sys.deno.net/track?waybills=${awb}`
+    );
+
+    const data = await res.json();
+
+    const shipment = data?.ShipmentData?.[0]?.Shipment;
+
+    if (!shipment) {
+      alert("No tracking found");
+      return;
+    }
+
+    // 🔥 FIND ORDER IN FIREBASE
+    const snap = await get(ref(db, "Telecallers"));
+    const telecallers = snap.val() || {};
+
+    let foundOrder = null;
+
+    for (const [tcKey, tc] of Object.entries(telecallers)) {
+      const orders = tc.Orders || {};
+
+      for (const phone of Object.keys(orders)) {
+        for (const [orderId, order] of Object.entries(orders[phone])) {
+          if (order.awb === awb) {
+            foundOrder = orderCard(order, tcKey, phone, orderId);
+            break;
+          }
+        }
+      }
+    }
+
+    if (!foundOrder) {
+      alert("Order not found in system");
+      return;
+    }
+
+    // 🔥 SHOW ONLY THIS ORDER
+    container.innerHTML = `
+      <div class="bg-black/40 p-5 rounded-xl border border-gray-700">
+
+        <div class="text-lg text-green-400 mb-3">
+          🔎 AWB Search Result
+        </div>
+
+        <div class="bg-white/10 p-3 rounded border ${getStatusBorder(foundOrder.status)}">
+
+          <div class="font-semibold">${foundOrder.name}</div>
+          <div>📞 ${foundOrder.phone}</div>
+          <div>Status: ${foundOrder.status}</div>
+          <div>AWB: ${foundOrder.awb}</div>
+          <div>Order ID: ${foundOrder.orderId}</div>
+          ${pendingActions(foundOrder)}
+
+        </div>
+
+      </div>
+    `;
+
+  } catch (err) {
+    console.error(err);
+    alert("Error searching AWB");
+  }
+}
+
+
+function startRealtimeListener() {
+
+  onValue(ref(db, "Telecallers"), (snap) => {
+
+    const telecallers = snap.val() || {};
+    window.telecallersData = telecallers;
+    let allOrders = [];
+
+    Object.entries(telecallers).forEach(([emailKey, tcData]) => {
+
+      const ordersRoot = tcData.Orders || {};
+
+      Object.entries(ordersRoot).forEach(([phone, group]) => {
+        Object.entries(group).forEach(([orderId, order]) => {
+          allOrders.push(orderCard(order, emailKey, phone, orderId));
+        });
+      });
+
+    });
+
+    // 🔥 STORE IN CACHE
+    allOrdersCache = allOrders;
+
+    // 🔥 RENDER AFTER FETCH
+    renderUI();
+  });
+}
+
+function renderUI() {
+
+  let filtered = [...allOrdersCache];
+
+   // ❌ REMOVE CANCELLED ORDERS
+  filtered = filtered.filter(o => {
+    const status = (o.status || "").toUpperCase();
+    return !status.includes("CANCELLED");
+  });
+
+  const now = Date.now();
+
+  // 🔍 SEARCH FILTER
+  if (searchQuery) {
+    filtered = filtered.filter(o =>
+      o.name?.toLowerCase().includes(searchQuery) ||
+      String(o.phone || "").includes(searchQuery)
+    );
+  }
+
+  // 👤 TELECALLER FILTER
+  if (selectedTelecaller !== "ALL") {
+    filtered = filtered.filter(o =>
+      o.telecallerKey === selectedTelecaller
+    );
+  }
+
+  // 📅 DATE FILTER
+  filtered = filtered.filter(o => {
+
+    if (!o.createdAt) return selectedDateRange === "ALL";
+
+    switch (selectedDateRange) {
+
+      case "TODAY":
+        return new Date(o.createdAt).toDateString() === new Date().toDateString();
+
+      case "LAST_7":
+        return o.createdAt >= now - 7 * 24 * 60 * 60 * 1000;
+
+      case "THIS_MONTH": {
+        const d = new Date(o.createdAt);
+        const n = new Date();
+        return d.getMonth() === n.getMonth() &&
+               d.getFullYear() === n.getFullYear();
+      }
+
+      case "CUSTOM":
+        if (!customFromDate || !customToDate) return true;
+        return o.createdAt >= customFromDate && o.createdAt <= customToDate;
+
+      default:
+        return true;
+    }
+  });
+
+// 🔥 SORT FIRST (VERY IMPORTANT)
+filtered.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+
+  // 📊 TOTAL ORDERS
+const totalOrders = filtered.length;
+
+// 📦 DELIVERED (FROM DELIVERED NODE) + RTO + REVENUE
+
+let deliveredCount = 0;
+let rtoCount = 0;
+let totalRevenue = 0;
+
+const deliveredNow = Date.now();
+
+// 🔥 GET DELIVERED DATA FROM TELECALLERS
+const deliveredOrders = [];
+
+Object.values(filtered).forEach(order => {
+
+  // RTO remains SAME
+  const status = (order.status || "").toUpperCase();
+
+  if (status.includes("RTO")) {
+    rtoCount++;
+  }
+
+});
+
+// 🔥 LOOP ALL TELECALLERS
+Object.entries(window.telecallersData || {}).forEach(([emailKey, tcData]) => {
+
+  const deliveredRoot = tcData.Delivered || {};
+
+  Object.values(deliveredRoot).forEach(group => {
+
+  Object.values(group).forEach(deliveredOrder => {
+
+    // 👤 TELECALLER FILTER
+    if (
+      selectedTelecaller !== "ALL" &&
+      emailKey !== selectedTelecaller
+    ) {
+      return;
+    }
+
+    const deliveredAt = Number(deliveredOrder.deliveredAt);
+    const createdAt = Number(deliveredOrder.createdAt);
+
+    if (!deliveredAt) return;
+
+    // Delivery count ALWAYS uses delivery date
+    let deliveryInclude = true;
+
+    switch (selectedDateRange) {
+
+      case "TODAY":
+        deliveryInclude =
+          new Date(deliveredAt).toDateString() ===
+          new Date().toDateString();
+        break;
+
+      case "LAST_7":
+        deliveryInclude =
+          deliveredAt >= deliveredNow - 7 * 24 * 60 * 60 * 1000;
+        break;
+
+      case "THIS_MONTH": {
+        const d = new Date(deliveredAt);
+        const n = new Date();
+
+        deliveryInclude =
+          d.getMonth() === n.getMonth() &&
+          d.getFullYear() === n.getFullYear();
+
+        break;
+      }
+
+      case "CUSTOM":
+        if (customFromDate && customToDate) {
+          deliveryInclude =
+            deliveredAt >= customFromDate &&
+            deliveredAt <= customToDate;
+        }
+        break;
+    }
+
+    // ✅ Delivered count
+    if (deliveryInclude) {
+      deliveredCount++;
+    }
+
+
+    // ==========================================
+    // 💰 REVENUE DATE
+    // ==========================================
+
+    const isPrepaid =
+      String(deliveredOrder.paymentMode || "").toUpperCase() === "PREPAID";
+
+    // PREPAID → created date
+    // COD → delivered date
+    const revenueDate = isPrepaid
+      ? createdAt
+      : deliveredAt;
+
+    if (!revenueDate) return;
+
+    let revenueInclude = true;
+
+    switch (selectedDateRange) {
+
+      case "TODAY":
+        revenueInclude =
+          new Date(revenueDate).toDateString() ===
+          new Date().toDateString();
+        break;
+
+      case "LAST_7":
+        revenueInclude =
+          revenueDate >= deliveredNow - 7 * 24 * 60 * 60 * 1000;
+        break;
+
+      case "THIS_MONTH": {
+        const d = new Date(revenueDate);
+        const n = new Date();
+
+        revenueInclude =
+          d.getMonth() === n.getMonth() &&
+          d.getFullYear() === n.getFullYear();
+
+        break;
+      }
+
+      case "CUSTOM":
+        if (customFromDate && customToDate) {
+          revenueInclude =
+            revenueDate >= customFromDate &&
+            revenueDate <= customToDate;
+        }
+        break;
+    }
+
+    // ✅ Add revenue according to payment mode
+    if (revenueInclude) {
+      totalRevenue += Number(deliveredOrder.amount || 0);
+    }
+
+  });
+
+});
+
+});
+
+const totalClosed = deliveredCount + rtoCount;
+
+const deliveryRate = totalClosed
+  ? ((deliveredCount / totalClosed) * 100).toFixed(1)
+  : 0;
+
+// Optional: RTO rate too
+const rtoRate = totalClosed
+  ? ((rtoCount / totalClosed) * 100).toFixed(1)
+  : 0;
+
+// 🎯 UPDATE UI
+document.getElementById("totalOrders").innerText =
+  `Total Orders: ${totalOrders}`;
+
+document.getElementById("deliveredCount").innerText =
+  `Delivered: ${deliveredCount}`;
+
+document.getElementById("rtoCount").innerText =
+  `RTO: ${rtoCount}`;
+
+document.getElementById("totalRevenue").innerText =
+  `Revenue: ₹${totalRevenue.toLocaleString()}`;
+
+  document.getElementById("deliveryRate").innerText =
+  `Delivery Rate: ${deliveryRate}%`;
+
+  document.getElementById("rtoRate").innerText =
+  `RTO Rate: ${rtoRate}%`;
+
+
+  // Limit the cards only. Dashboard totals still include completed orders.
+  const pending = filtered.filter(isPending);
+  pendingCount.textContent = pending.length;
+  if (pendingOnly.checked) filtered = pending;
+
+  if (!filtered.length) {
+    container.innerHTML = pendingOnly.checked
+      ? "<p>No pending orders match these filters.</p>"
+      : "<p>No orders found</p>";
+    return;
+  }
+  // 📅 GROUP BY DATE
+  const grouped = {};
+
+  filtered.forEach(o => {
+    const d = new Date(o.createdAt);
+    const key = !o.createdAt ? "Date unavailable" :
+      String(d.getDate()).padStart(2, "0") + "/" +
+      String(d.getMonth()+1).padStart(2, "0") + "/" +
+      d.getFullYear();
+
+    if (!grouped[key]) grouped[key] = [];
+    grouped[key].push(o);
+  });
+
+  // 🎨 RENDER
+  let html = "";
+
+  Object.entries(grouped).forEach(([date, orders]) => {
+
+    html += `
+      <div class="bg-black/40 p-5 rounded-xl mb-6 border border-gray-700">
+        <div class="text-lg font-bold text-purple-300 mb-4">
+          📅 ${date}
+        </div>
+    `;
+
+    orders.forEach(o => {
+
+      html += `
+        <div class="bg-white/10 p-3 mb-2 rounded-lg border-2 ${getStatusBorder(o.status)}">
+
+          <div class="flex justify-between">
+            <div class="font-semibold">
+  ${o.name}
+
+  ${o.isBlackBox ? `
+    <span class="bg-black text-white px-2 py-0.5 rounded ml-1 text-xs">
+      BLACK BOX
+    </span>
+  ` : ""}
+
+  ${o.isWellness ? `
+    <span class="bg-purple-600 text-white px-2 py-0.5 rounded ml-1 text-xs">
+      WELLNESS
+    </span>
+  ` : ""}
+
+  ${o.isGas ? `
+    <span class="bg-orange-500 text-white px-2 py-0.5 rounded ml-1 text-xs">
+      GAS
+    </span>
+  ` : ""}
+
+  <span class="bg-black text-white px-2 py-0.5 rounded ml-1 text-xs">
+    Qty: ${o.quantity || 1}
+  </span>
+</div>
+            <div class="text-sm text-gray-400">${o.telecaller}</div>
+          </div>
+
+          <div class="text-sm">📞 ${o.phone}</div>
+          <div class="text-sm">Amount: ₹${o.amount || "0"}</div>
+
+          <div class="text-sm ${getStatusText(o.status)}">
+            Status: ${o.status || "N/A"}
+          </div>
+
+          <div class="text-sm">
+            AWB:
+            ${
+              o.awb
+                ? `<span onclick="openTrackingByAWB('${o.awb}')"
+                    class="text-blue-400 underline cursor-pointer hover:text-blue-200">
+                    ${o.awb}
+                  </span>`
+                : "-"
+            }
+          </div>
+          <div class="text-sm">Order ID: ${o.orderId}</div>
+          ${pendingActions(o)}
+
+        </div>
+      `;
+    });
+
+    html += `</div>`;
+  });
+
+  container.innerHTML = html;
+}
+
+
+/* ==========================================
+   DELIVERED ORDERS EXCEL EXPORT
+========================================== */
+
+function openDeliveredExportModal() {
+  const modal = document.getElementById("deliveredExportModal");
+
+  const now = new Date();
+
+  const firstDay = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    1
+  );
+
+  const lastDay = new Date(
+    now.getFullYear(),
+    now.getMonth() + 1,
+    0
+  );
+
+  document.getElementById("exportFromDate").value =
+    formatDateForInput(firstDay);
+
+  document.getElementById("exportToDate").value =
+    formatDateForInput(lastDay);
+
+  modal.classList.remove("hidden");
+}
+
+
+function closeDeliveredExportModal() {
+  document
+    .getElementById("deliveredExportModal")
+    .classList.add("hidden");
+}
+
+
+function formatDateForInput(date) {
+  const year = date.getFullYear();
+
+  const month = String(
+    date.getMonth() + 1
+  ).padStart(2, "0");
+
+  const day = String(
+    date.getDate()
+  ).padStart(2, "0");
+
+  return `${year}-${month}-${day}`;
+}
+
+
+function formatExcelDate(timestamp) {
+  if (!timestamp) return "";
+
+  const date = new Date(Number(timestamp));
+
+  return date.toLocaleString("en-IN", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+
+async function exportDeliveredOrdersXLSX() {
+
+  const fromValue =
+    document.getElementById("exportFromDate").value;
+
+  const toValue =
+    document.getElementById("exportToDate").value;
+
+
+  if (!fromValue || !toValue) {
+    alert("Please select both From Date and To Date.");
+    return;
+  }
+
+
+  if (fromValue > toValue) {
+    alert("From Date cannot be after To Date.");
+    return;
+  }
+
+
+  const fromDate = new Date(
+    fromValue + "T00:00:00"
+  ).getTime();
+
+  const toDate = new Date(
+    toValue + "T23:59:59.999"
+  ).getTime();
+
+
+  try {
+
+    const snapshot =
+      await get(ref(db, "Telecallers"));
+
+    const telecallers =
+      snapshot.val() || {};
+
+    const deliveredOrders = [];
+
+
+    /*
+    ==========================================
+    GET DELIVERED ORDERS
+    ==========================================
+    */
+
+    Object.entries(telecallers).forEach(
+      ([emailKey, tcData]) => {
+
+        const deliveredRoot =
+          tcData.Delivered || {};
+
+        const telecaller =
+          emailKey
+            .split("_")[0]
+            .toUpperCase();
+
+
+        Object.values(deliveredRoot).forEach(
+          group => {
+
+            Object.values(group || {}).forEach(
+              order => {
+
+                const deliveredAt =
+                  Number(order.deliveredAt);
+
+
+                if (!deliveredAt) return;
+
+
+                if (
+                  deliveredAt < fromDate ||
+                  deliveredAt > toDate
+                ) {
+                  return;
+                }
+
+
+                deliveredOrders.push({
+
+                  ...order,
+
+                  telecaller:
+                    order.telecaller || telecaller,
+
+                  deliveredAt
+
+                });
+
+              }
+            );
+
+          }
+        );
+
+      }
+    );
+
+
+    if (!deliveredOrders.length) {
+
+      alert(
+        `No delivered orders found between ${fromValue} and ${toValue}.`
+      );
+
+      return;
+    }
+
+
+    /*
+    ==========================================
+    SORT NEWEST DELIVERY FIRST
+    ==========================================
+    */
+
+    deliveredOrders.sort(
+      (a, b) =>
+        Number(b.deliveredAt || 0) -
+        Number(a.deliveredAt || 0)
+    );
+
+
+    /*
+    ==========================================
+    CREATE EXCEL ROW
+    ==========================================
+    */
+
+    function createExcelRow(order) {
+
+      return {
+
+        "Delivery Date":
+          formatExcelDate(order.deliveredAt),
+
+        "Customer Name":
+          order.name || "",
+
+        "Phone":
+          order.phone || "",
+
+        "Amount":
+          Number(order.amount || 0),
+
+        "AWB":
+          order.awb || "",
+
+        "Order ID":
+          order.orderId || "",
+
+        "Telecaller":
+          order.telecaller || "",
+
+        "Quantity":
+          Number(order.quantity || 1),
+
+        "Status":
+          order.status || "DELIVERED",
+
+        "Black Box":
+          order.isBlackBox ? "YES" : "NO",
+
+        "Wellness":
+          order.isWellness ? "YES" : "NO",
+
+        "Gas":
+          order.isGas ? "YES" : "NO",
+
+        "Address":
+          order.address || "",
+
+        "City":
+          order.city || "",
+
+        "State":
+          order.state || "",
+
+        "Pincode":
+          order.pincode || "",
+
+        "Created At":
+          formatExcelDate(order.createdAt)
+
+      };
+
+    }
+
+
+    /*
+    ==========================================
+    ALL DELIVERED
+    ==========================================
+    */
+
+    const allData =
+      deliveredOrders.map(createExcelRow);
+
+
+    /*
+    ==========================================
+    CREATE WORKBOOK
+    ==========================================
+    */
+
+    const workbook =
+      XLSX.utils.book_new();
+
+
+    /*
+    ==========================================
+    ADD SHEET FUNCTION
+    ==========================================
+    */
+
+    function addSheet(
+      workbook,
+      data,
+      sheetName
+    ) {
+
+      if (!data.length) {
+
+        data = [
+          {
+            "Message":
+              "No orders found for this category."
+          }
+        ];
+
+      }
+
+
+      const worksheet =
+        XLSX.utils.json_to_sheet(data);
+
+
+      /*
+      Freeze first row
+      */
+
+      worksheet["!freeze"] = {
+        xSplit: 0,
+        ySplit: 1
+      };
+
+
+      /*
+      Auto filter
+      */
+
+      const range =
+        XLSX.utils.decode_range(
+          worksheet["!ref"]
+        );
+
+      worksheet["!autofilter"] = {
+        ref:
+          XLSX.utils.encode_range(range)
+      };
+
+
+      /*
+      Column widths
+      */
+
+      worksheet["!cols"] = [
+
+        { wch: 20 }, // Delivery Date
+        { wch: 25 }, // Name
+        { wch: 15 }, // Phone
+        { wch: 12 }, // Amount
+        { wch: 18 }, // AWB
+        { wch: 20 }, // Order ID
+        { wch: 18 }, // Telecaller
+        { wch: 10 }, // Qty
+        { wch: 18 }, // Status
+        { wch: 12 }, // Black Box
+        { wch: 12 }, // Wellness
+        { wch: 10 }, // Gas
+        { wch: 45 }, // Address
+        { wch: 18 }, // City
+        { wch: 18 }, // State
+        { wch: 12 }, // Pincode
+        { wch: 20 }  // Created At
+
+      ];
+
+
+      XLSX.utils.book_append_sheet(
+        workbook,
+        worksheet,
+        sheetName
+      );
+
+    }
+
+
+    /*
+    ==========================================
+    SHEET 1
+    ==========================================
+    */
+
+    addSheet(
+      workbook,
+      allData,
+      "All Delivered"
+    );
+
+
+    /*
+    ==========================================
+    BLACK BOX SHEET
+    ==========================================
+    */
+
+    const blackBoxData =
+      deliveredOrders
+        .filter(o => o.isBlackBox)
+        .map(createExcelRow);
+
+
+    addSheet(
+      workbook,
+      blackBoxData,
+      "Black Box"
+    );
+
+
+    /*
+    ==========================================
+    WELLNESS SHEET
+    ==========================================
+    */
+
+    const wellnessData =
+      deliveredOrders
+        .filter(o => o.isWellness)
+        .map(createExcelRow);
+
+
+    addSheet(
+      workbook,
+      wellnessData,
+      "Wellness"
+    );
+
+
+    /*
+    ==========================================
+    GAS SHEET
+    ==========================================
+    */
+
+    const gasData =
+      deliveredOrders
+        .filter(o => o.isGas)
+        .map(createExcelRow);
+
+
+    addSheet(
+      workbook,
+      gasData,
+      "Gas"
+    );
+
+
+    /*
+    ==========================================
+    SUMMARY SHEET
+    ==========================================
+    */
+
+    const totalRevenue =
+      deliveredOrders.reduce(
+        (sum, order) =>
+          sum + Number(order.amount || 0),
+        0
+      );
+
+
+    const summaryData = [
+
+      {
+        "Report":
+          "Delivered Orders Report"
+      },
+
+      {
+        "From Date":
+          fromValue,
+
+        "To Date":
+          toValue
+      },
+
+      {
+        "Total Delivered Orders":
+          deliveredOrders.length
+      },
+
+      {
+        "Total Revenue":
+          totalRevenue
+      },
+
+      {
+        "Black Box Orders":
+          blackBoxData.length
+      },
+
+      {
+        "Wellness Orders":
+          wellnessData.length
+      },
+
+      {
+        "Gas Orders":
+          gasData.length
+      }
+
+    ];
+
+
+    const summarySheet =
+      XLSX.utils.json_to_sheet(
+        summaryData
+      );
+
+
+    summarySheet["!cols"] = [
+      { wch: 28 },
+      { wch: 25 }
+    ];
+
+
+    XLSX.utils.book_append_sheet(
+      workbook,
+      summarySheet,
+      "Summary"
+    );
+
+
+    /*
+    ==========================================
+    DOWNLOAD
+    ==========================================
+    */
+
+    const fileName =
+      `Delivered_Orders_${fromValue}_to_${toValue}.xlsx`;
+
+
+    XLSX.writeFile(
+      workbook,
+      fileName
+    );
+
+
+    alert(
+      `✅ ${deliveredOrders.length} delivered orders exported successfully.`
+    );
+
+
+    closeDeliveredExportModal();
+
+
+  } catch (error) {
+
+    console.error(
+      "Excel export error:",
+      error
+    );
+
+    alert(
+      "❌ Failed to export delivered orders."
+    );
+
+  }
+
+}
+
+
+window.openDeliveredExportModal =
+  openDeliveredExportModal;
+
+window.closeDeliveredExportModal =
+  closeDeliveredExportModal;
+
+window.exportDeliveredOrdersXLSX =
+  exportDeliveredOrdersXLSX;
+
+let selectedTelecaller = "ALL";
+
+async function loadTelecallerDropdown() {
+
+  const snap = await get(ref(db, "Telecallers"));
+  const telecallers = snap.val() || {};
+
+  const dropdown = document.getElementById("telecallerFilter");
+
+  dropdown.innerHTML = `<option value="ALL">All Telecallers</option>`;
+
+  Object.keys(telecallers).forEach(emailKey => {
+
+    const name = emailKey.split("_")[0].toUpperCase();
+
+    dropdown.innerHTML += `
+      <option value="${emailKey}">${name}</option>
+    `;
+
+  });
+
+  // 🔥 KEEP SELECTED VALUE
+  dropdown.value = selectedTelecaller;
+}
+    let isFetching = false;
+
+async function fetchAndStoreWaybills() {
+
+  if (isFetching) {
+    alert("Already fetching, please wait...");
+    return;
+  }
+
+  const input = prompt("Enter number of waybills to fetch (max 10000):", "200");
+
+  if (!input) return;
+
+  const count = Number(input);
+
+  if (!count || count <= 0 || count > 10000) {
+    alert("Enter valid number (1 - 10000)");
+    return;
+  }
+
+  isFetching = true;
+
+  try {
+
+    const res = await fetch(
+      "https://proxy-new.ssrijan-007-sys.deno.net/fetch-waybills",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ count })
+      }
+    );
+
+    let data;
+
+    try {
+      data = await res.json();
+    } catch (e) {
+      const text = await res.text();
+      console.error("Invalid response:", text);
+      alert("Server error: " + text);
+      return;
+    }
+
+    const waybills = data?.waybills || [];
+
+    if (!waybills.length) {
+      alert("No waybills received");
+      return;
+    }
+
+    const now = Date.now();
+
+    // ✅ SAFE WRITE (no crash)
+    for (const awb of waybills) {
+
+      if (!awb) continue;
+
+      await set(
+        ref(db, `Waybills/unused/${awb}`),
+        {
+          fetchedAt: now,
+          used: false
+        }
+      );
+    }
+
+    alert(`✅ ${waybills.length} waybills added successfully`);
+
+  } catch (err) {
+    console.error(err);
+    alert("Error fetching waybills");
+  } finally {
+    isFetching = false;
+  }
+}
+
+window.fetchAndStoreWaybills = fetchAndStoreWaybills;
+
+async function loadWaybillCount() {
+
+  try {
+    const snap = await get(ref(db, "Waybills/unused"));
+
+    const data = snap.val() || {};
+
+    const count = Object.keys(data).length;
+
+    document.getElementById("waybillCount").innerText = count;
+
+  } catch (err) {
+    console.error(err);
+    document.getElementById("waybillCount").innerText = "Error";
+  }
+}loadWaybillCount();
+
+    function logout(){ localStorage.clear(); location.href="../index.html"; }
+    window.logout = logout;
+
+    window.onload = async () => {
+      const awbSearchInput = document.getElementById("awbSearchInput");
+  await loadTelecallerDropdown();
+  startRealtimeListener(); // 🔥 IMPORTANT
+};
+
+  </script>
+</head>
+
+<body class="bg-gray-900 text-white p-6">
+
+  <div class="max-w-6xl mx-auto">
+
+    <!-- Header -->
+    <div class="flex justify-between items-center mb-6">
+      <h1 class="text-3xl font-bold text-blue-400">
+        Admin Dashboard
+      </h1>
+      <div class="flex gap-3">
+      <button onclick="location.href='payment.html'" class="bg-green-600 hover:bg-green-700 px-4 py-1 rounded">
+        Payment
+      </button>
+      <button onclick="logout()" class="bg-red-600 hover:bg-red-700 px-4 py-1 rounded">
+        Logout
+      </button>
+      </div>
+    </div>
+
+    <div class="bg-black/40 p-4 rounded-lg mb-6 flex justify-between items-center border border-gray-700">
+
+  <div class="text-lg">
+    📦 Available Waybills:
+    <span id="waybillCount" class="text-green-400 font-bold">0</span>
+  </div>
+
+  <button onclick="fetchAndStoreWaybills()"
+    class="bg-green-600 px-4 py-2 rounded shadow-lg">
+    ➕ Add Waybill
+  </button>
+
+</div>
+
+  <select id="telecallerFilter"
+  class="mb-4 px-3 py-2 rounded bg-black border border-gray-600 text-white">
+  <option value="ALL">All Telecallers</option>
+  </select>
+
+  <div class="flex flex-wrap gap-3 mb-4 items-center">
+
+  <!-- 🔍 Search Name/Phone -->
+  <input id="searchInput"
+    placeholder="Search Name or Phone"
+    class="px-3 py-2 rounded bg-black border border-gray-600 text-white w-60"/>
+
+
+  <!-- 📅 Date Filter -->
+  <select id="dateFilter"
+    class="px-3 py-2 rounded bg-black border border-gray-600 text-white">
+    <option value="ALL">All Time</option>
+    <option value="TODAY">Today</option>
+    <option value="LAST_7">Last 7 Days</option>
+    <option value="THIS_MONTH">This Month</option>
+    <option value="CUSTOM">Custom</option>
+  </select>
+
+  <button
+  onclick="openDeliveredExportModal()"
+  class="bg-green-600 hover:bg-green-700 px-4 py-2 rounded font-semibold shadow">
+  📥 Export Delivered Orders
+</button>
+
+  <input type="date" id="fromDate"
+    class="px-2 py-2 rounded bg-white border border-gray-600 text-black hidden">
+
+  <input type="date" id="toDate"
+    class="px-2 py-2 rounded bg-white border border-gray-600 text-black hidden">
+
+  <div id="deliveryRate"
+  class=" ml-auto bg-blue-600 px-4 py-2 rounded font-semibold">
+  Delivery Rate: 0%
+</div>
+<div id="rtoRate"
+  class="bg-red-600 px-4 py-2 rounded font-semibold">
+  RTO Rate: 0%
+</div>
+
+</div>
+
+
+
+
+    <div class="flex justify-between items-center mb-4 flex-wrap gap-2">
+
+  <div id="totalOrders"
+    class="bg-blue-600 px-4 py-2 rounded font-semibold">
+    Total Orders: 0
+  </div>
+
+  <!-- RIGHT GROUP -->
+  <div class="flex gap-2">
+    <div id="deliveredCount"
+      class="bg-blue-600 px-4 py-2 rounded font-semibold">
+      Delivered: 0
+    </div>
+
+    <div id="rtoCount"
+      class="bg-red-600 px-4 py-2 rounded font-semibold">
+      RTO: 0
+    </div>
+
+    <div id="totalRevenue"
+      class="bg-green-600 px-4 py-2 rounded font-semibold">
+      Revenue: ₹0
+    </div>
+  </div>
+</div>
+    <label class="inline-flex items-center gap-2 mb-4 rounded-lg border border-yellow-400/40 bg-yellow-400/10 px-3 py-2 text-sm font-semibold text-yellow-200 cursor-pointer">
+      <input id="pendingOnly" type="checkbox" aria-controls="adminOrders"
+        class="h-4 w-4 accent-yellow-400">
+      Show pending only
+      <span id="pendingCount" class="rounded-full bg-yellow-300 px-2 text-gray-900">0</span>
+    </label>
+    <div id="adminOrders"></div>
+    <div id="orderNotice" role="status" aria-live="polite"
+      class="hidden fixed bottom-5 left-1/2 -translate-x-1/2 z-50 rounded-lg bg-gray-800 border border-gray-600 px-4 py-3 text-sm font-medium text-white shadow-xl"></div>
+  </div>
+
+
+  <!-- TRACKING MODAL -->
+<div id="trackingModal"
+  class="hidden fixed inset-0 bg-black/70 flex justify-center items-center z-50">
+
+  <div class="bg-white text-black p-6 rounded w-full max-w-xl relative max-h-[80vh] flex flex-col">
+
+    <!-- CLOSE -->
+    <button onclick="closeTracking()"
+      class="absolute top-3 right-3 text-xl font-bold text-red-600">
+      ✕
+    </button>
+
+    <h2 class="text-lg font-bold mb-3">📦 Tracking Details</h2>
+
+    <div id="trackingTimeline"
+      class="flex-1 overflow-y-auto bg-gray-100 p-3 rounded space-y-3">
+    </div>
+
+  </div>
+</div>
+
+
+<!-- DELIVERED ORDERS EXPORT MODAL -->
+<div id="deliveredExportModal"
+  class="hidden fixed inset-0 bg-black/70 flex justify-center items-center z-50 p-4">
+
+  <div class="bg-gray-900 border border-gray-700 rounded-xl p-6 w-full max-w-md">
+
+    <div class="flex justify-between items-center mb-5">
+      <h2 class="text-xl font-bold text-green-400">
+        📥 Export Delivered Orders
+      </h2>
+
+      <button
+        onclick="closeDeliveredExportModal()"
+        class="text-red-400 text-xl font-bold">
+        ✕
+      </button>
+    </div>
+
+    <p class="text-gray-400 text-sm mb-5">
+      Select the delivery timeline you want to download.
+    </p>
+
+    <label class="block text-sm mb-2">From Date</label>
+    <input
+      type="date"
+      id="exportFromDate"
+      class="w-full px-3 py-2 rounded bg-white text-black mb-4">
+
+    <label class="block text-sm mb-2">To Date</label>
+    <input
+      type="date"
+      id="exportToDate"
+      class="w-full px-3 py-2 rounded bg-white text-black mb-5">
+
+    <div class="flex gap-3">
+
+      <button
+        onclick="closeDeliveredExportModal()"
+        class="flex-1 bg-gray-700 hover:bg-gray-600 px-4 py-2 rounded">
+        Cancel
+      </button>
+
+      <button
+        onclick="exportDeliveredOrdersXLSX()"
+        class="flex-1 bg-green-600 hover:bg-green-700 px-4 py-2 rounded font-semibold">
+        📥 Download CSV
+      </button>
+
+    </div>
+
+  </div>
+</div>
+
+
+</body>
+
+</html>
